@@ -1,0 +1,18 @@
+# 個人設定、記錄與磁碟歷史（含磁碟識別碼），不可上傳
+data/
+# 虛擬環境、打包輸出、快取
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+# 第三方元件：由 tools/fetch_lhm.py、tools/fetch_pawnio.py 從官方來源下載
+lib/
+# 編輯器與工具設定
+.claude/
+.vscode/
+.idea/
+# 憑證與環境變數
+.env
+*.pem
+*.key
