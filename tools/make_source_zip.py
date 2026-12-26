@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 NAME = "電腦硬體監控工具"
-FILES = ["start.bat", "start-admin.bat", "setup.bat", "run_monitor.py", "requirements.txt", "README.md", "tools/fetch_lhm.py"]
+FILES = ["start.bat", "start-admin.bat", "setup.bat", "run_monitor.py", "requirements.txt", "README.md", "LICENSE", "tools/fetch_lhm.py"]
 FOLDERS = ["monitor", "web", "lib/lhm"]
 
 
