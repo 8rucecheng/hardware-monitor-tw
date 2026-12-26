@@ -11,6 +11,16 @@
 > 這項功能預設關閉（所有風扇都是「自動」），使用前請先讀「風扇轉速控制」的安全機制與限制，並在設定後觀察溫度。
 > 本專案與 Microsoft、HWiNFO、MSI、NVIDIA、HP 等公司無關。
 
+## 畫面
+
+![硬體重點資訊：左側是各硬體的資訊卡片，右側是 CPU 的詳細圖表](docs/screenshots/overview.png)
+
+| 風扇轉速控制 | 磁碟健康與剩餘壽命推估 | 摘要小視窗 |
+|:---:|:---:|:---:|
+| <img src="docs/screenshots/fan-control.png" alt="每個風扇的溫度曲線與溫度來源" width="380"> | <img src="docs/screenshots/disk-health.png" alt="磁碟健康度、容量使用率與預估剩餘壽命" width="380"> | <img src="docs/screenshots/summary.png" alt="收合後的摘要小視窗" width="170"> |
+
+截圖中的電腦名稱與磁碟序號已替換。
+
 ## 免安裝執行檔（選用）
 
 `dist\電腦硬體監控工具\` 是資料夾版（約 30 MB，1.10.4 起；含 PawnIO 安裝檔），內含 Python 與所有元件，**目標電腦不需要安裝 Python**，也不需要網路。
