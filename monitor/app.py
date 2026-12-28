@@ -44,7 +44,7 @@ else:
 WEB = BUNDLE / "web"
 LIB_LHM = BUNDLE / "lib" / "lhm"
 PAWNIO_SETUP = BUNDLE / "lib" / "pawnio" / "PawnIO_setup.exe"   # 隨程式打包的 PawnIO 官方安裝檔（tools/fetch_pawnio.py 下載）
-VERSION = "1.10.5"
+VERSION = "1.10.6"
 
 
 def _pick_data_dir() -> Path:
@@ -156,7 +156,8 @@ class WindowTracker:
             # 同一個視窗重新登記（網頁重新整理、監控程式重新啟動）時取代舊的登記，避免舊狀態干擾磁吸判斷
             self.clients = {k: v for k, v in self.clients.items() if is_window(v["hwnd"]) and v["hwnd"] != hwnd}
             self.clients[cid] = {"hwnd": hwnd, "summary": bool(summary), "full": None, "pending": None,
-                                 "last": window_rect(hwnd), "quiet": 0.0, "moved": 0.0, "settling": False}
+                                 "last": window_rect(hwnd), "quiet": 0.0, "moved": 0.0, "settling": False,
+                                 "pin": bool(self.app.settings.get("always_on_top")), "pin_lost": False}
             self._apply_alpha(self.clients[cid])
             if restore and not summary:
                 self._place_full(self.clients[cid])
@@ -182,6 +183,35 @@ class WindowTracker:
     def hwnd(self, cid: str):
         c = self.clients.get(cid or "")
         return c["hwnd"] if c and is_window(c["hwnd"]) else None
+
+    # ------------------------------------------------------------ 置頂
+    def pin(self, cid: str, hwnds: list, on: bool) -> bool:
+        """設定（或取消）置頂並確認結果，沒有生效就再試。
+
+        必須和透明度、移動視窗共用同一個鎖：兩者同時修改同一個視窗的延伸樣式時，置頂偶爾會被蓋掉
+        （1.10.5 以前開機時偶爾沒有置頂的原因）。
+        """
+        for i in range(5):
+            if i:
+                time.sleep(0.1)
+            with self.lock:
+                c = self.clients.get(cid or "")
+                if c:
+                    c["pin"] = on
+                if all([set_topmost(h, on) and is_topmost(h) == on for h in hwnds]):
+                    return True
+        return False
+
+    def _keep_pinned(self, c: dict) -> None:
+        """應該置頂的視窗如果不在最上層就補上（呼叫時已持有 lock）。只在狀態改變時寫入記錄。"""
+        h = c["hwnd"]
+        if not c["pin"] or is_topmost(h):
+            c["pin_lost"] = False
+            return
+        ok = set_topmost(h, True) and is_topmost(h)
+        if ok or not c["pin_lost"]:
+            log.info("topmost was lost, restored: %s", ok)
+        c["pin_lost"] = not ok
 
     # ------------------------------------------------------------ 透明度
     def _apply_alpha(self, c, opaque: bool = False) -> None:
@@ -468,6 +498,7 @@ class WindowTracker:
                     if not is_window(h):
                         del self.clients[cid]
                         continue
+                    self._keep_pinned(c)
                     if not c["summary"]:
                         c["pending"] = None
                         self._remember_full(c)
@@ -694,9 +725,8 @@ class App:
                 wins = find_windows_by_title(token)
         if not wins:
             return {"ok": False, "message": "找不到顯示本頁的視窗（目前的瀏覽器或預覽環境不支援）"}
-        applied = [set_topmost(h, on) for h, _ in wins]
+        ok = self.windows.pin(cid, [h for h, _ in wins], on)
         state = [is_topmost(h) for h, _ in wins]
-        ok = all(applied) and all(s == on for s in state)
         log.info("topmost=%s on %d window(s): %s", on, len(wins), ok)
         return {"ok": ok, "count": len(wins), "topmost": all(state),
                 "message": "" if ok else "設定失敗（視窗可能屬於權限較高的程式）"}

@@ -2415,7 +2415,9 @@ async function boot() {
   else switchTab(S.tab);
   updateTopmostButtons();
   updateOpacityUI();
-  if (S.status.settings && S.status.settings.always_on_top) applyTopmost(true);   // 恢復上次的置頂設定
+  if (S.status.settings && S.status.settings.always_on_top) {   // 恢復上次的置頂設定；開機忙碌時若失敗，稍後再試一次
+    applyTopmost(true).then(r => { if (!r.ok && S.winCtl) setTimeout(() => { if (!S.topmost) applyTopmost(true); }, 3000); });
+  }
   setTimeout(poll, 300);
 }
 
