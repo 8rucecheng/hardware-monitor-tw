@@ -44,7 +44,7 @@ else:
 WEB = BUNDLE / "web"
 LIB_LHM = BUNDLE / "lib" / "lhm"
 PAWNIO_SETUP = BUNDLE / "lib" / "pawnio" / "PawnIO_setup.exe"   # 隨程式打包的 PawnIO 官方安裝檔（tools/fetch_pawnio.py 下載）
-VERSION = "1.10.6"
+VERSION = "1.10.7"
 
 
 def _pick_data_dir() -> Path:

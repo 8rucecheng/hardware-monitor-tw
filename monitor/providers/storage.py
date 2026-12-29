@@ -76,6 +76,12 @@ def _cstr(buf: bytes, off: int) -> str:
     return buf[off:end if end >= 0 else len(buf)].decode("ascii", "replace").strip()
 
 
+def _ident_str(b: bytes) -> str:
+    """NVMe Identify 的文字欄位（ASCII，尾端補空白）；含有無法顯示的位元組（包括開頭的 NUL）時回傳空字串。"""
+    b = b.rstrip(b" \0").lstrip(b" ")
+    return b.decode("ascii") if all(32 <= c < 127 for c in b) else ""
+
+
 def _u128(b: bytes, off: int) -> int:
     return int.from_bytes(b[off:off + 16], "little")
 
@@ -88,6 +94,7 @@ class DiskState:
         self.model = ""
         self.serial = ""
         self.firmware = ""
+        self.old_key = ""         # 1.10.6 以前記錄磁碟歷史用的索引（見 _describe）
         self.vendor = ""
         self.bus = ""
         self.is_ssd: bool | None = None
@@ -177,17 +184,19 @@ class StorageProvider(Provider):
             d.size = struct.unpack_from("<q", raw, 24)[0]
         # NVMe Identify Controller（取得完整型號／序號／韌體）
         if d.protocol == "NVMe":
-            ident = self._nvme_query(h, data_type=1, value=1, length=4096)
-            if ident:
-                model = ident[24:64].decode("ascii", "replace").strip()
-                if model:
-                    d.model = model
-                sn = ident[4:24].decode("ascii", "replace").strip()
-                if sn:
-                    d.serial = sn
-                fw = ident[64:72].decode("ascii", "replace").strip()
-                if fw:
-                    d.firmware = fw
+            ident = self._nvme_query(h, data_type=1, value=1, length=4096) or b""
+            # 有些電腦的 Windows 對這個查詢回傳的是 Identify Namespace（容量等數字），不是控制器資訊。
+            # 1.10.6 以前直接當成文字，型號、序號會變成亂碼；現在型號不是正常文字時，就沿用上面裝置描述的內容。
+            # old_key 是舊版會算出的歷史索引，用來把舊記錄接到正確的名稱（_update_estimates）。
+            d.old_key = "|".join(ident[a:b].decode("ascii", "replace").strip() or cur
+                                 for a, b, cur in ((24, 64, d.model), (4, 24, d.serial)))
+            model = _ident_str(ident[24:64])
+            if model:
+                d.model = model
+                d.serial = _ident_str(ident[4:24]) or d.serial
+                d.firmware = _ident_str(ident[64:72]) or d.firmware
+            else:
+                d.model = d.model.removeprefix("NVMe ")   # 裝置描述的廠商欄位只寫「NVMe」，不是型號的一部分
 
     # ------------------------------------------------------------ NVMe
     @staticmethod
@@ -455,6 +464,9 @@ class StorageProvider(Provider):
             if not det.get("smart_ok") or not d.serial:
                 continue
             key = f"{d.model}|{d.serial}"
+            if key not in self.hist and d.old_key in self.hist and [x.old_key for x in self.disks].count(d.old_key) == 1:
+                self.hist[key] = self.hist.pop(d.old_key)   # 舊索引的記錄搬到正確的名稱（多顆磁碟共用時無法分辨，不搬）
+                changed = True
             rec = self.hist.setdefault(key, {"samples": []})
             snap = {"t": now, "poh": det.get("poh"), "used": det.get("used"), "written": det.get("written")}
             samples = rec["samples"]

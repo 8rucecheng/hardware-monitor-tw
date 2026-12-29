@@ -324,6 +324,8 @@ data/                settings.json、disk_history.json、monitor.log
 - 非 NVIDIA 顯示卡（AMD、Intel 內顯）的詳細資料需透過 HWiNFO 或 LibreHardwareMonitor 取得。
 - 風扇轉速控制已在 MSI B760M GAMING PLUS WIFI DDR4（Nuvoton NCT6687D）與 RTX 3060 上實測；其他主機板與 AMD 顯示卡依 LibreHardwareMonitor 的支援程度而定，尚未實測。
 - 透過 USB 外接盒或 RAID 控制器連接的磁碟，通常無法讀取 SMART。
+- 部分電腦的 Windows 不提供 NVMe 控制器資訊，型號、序號與韌體改用 Windows 裝置描述的內容，序號可能與磁碟標籤上的不同
+  （1.10.7 起；先前的版本會顯示成亂碼，舊的磁碟歷史會自動接到正確的名稱）。
 
 ## 使用的第三方元件
 
