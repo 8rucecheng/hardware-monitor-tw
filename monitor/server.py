@@ -74,7 +74,9 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/pawnio":
                 return self._json(app.pawnio_state())
             if u.path == "/api/disks":
-                return self._json({"disks": app.reg.extra.get("disks", []), "settings": {
+                # 拔掉的磁碟立即從清單消失，與資訊卡片一致（SMART 清單每幾次取樣才更新一次）
+                disks = [d for d in app.reg.extra.get("disks", []) if d["hw"] in app.reg.hardware]
+                return self._json({"disks": disks, "settings": {
                     "daily_hours": app.settings.get("daily_hours", 8)}})
             if u.path == "/api/export.csv":
                 return self._export(int(qs.get("window", "600")))

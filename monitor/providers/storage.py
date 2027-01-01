@@ -102,6 +102,8 @@ class DiskState:
         self.protocol = ""        # NVMe / ATA / 其他
         self.detail: dict = {}
         self.temp_sensors: list[int] = []
+        self.ident: tuple | None = None    # 裝置描述（介面、型號、序號），用來分辨同一編號是否換成另一顆磁碟
+        self.missed = 0                    # 連續幾次偵測打不開
 
 
 class StorageProvider(Provider):
@@ -123,53 +125,87 @@ class StorageProvider(Provider):
 
     # ------------------------------------------------------------ 偵測
     def start(self) -> None:
-        misses = 0
-        for n in range(32):
-            h = open_device(f"\\\\.\\PhysicalDrive{n}")
-            if not h:
-                misses += 1
-                if misses > 6 and n > 8:
-                    break
-                continue
-            try:
-                d = DiskState(n)
-                self._describe(h, d)
-                self.disks.append(d)
-            finally:
-                close_handle(h)
-        for d in self.disks:
-            kind = "SSD" if d.is_ssd else ("HDD" if d.is_ssd is False else "未知")
-            name = d.model or f"磁碟 {d.n}"
-            info = {
-                "型號": d.model or "—", "類型": f"{kind}（{d.protocol or d.bus}）",
-                "介面": d.bus or "—", "容量": _gb(d.size), "韌體": d.firmware or "—",
-            }
-            self.reg.add_hardware(Hardware(d.hw, "disk", name, self.key, order=30 + d.n, info=info))
-            self.reg.add_sensor(Sensor(f"smart/disk{d.n}/temp", d.hw, "磁碟溫度", "temperature", "°C", self.key, "temp", 0))
-            self.reg.add_sensor(Sensor(f"smart/disk{d.n}/life", d.hw, "剩餘壽命", "level", "%", self.key, "life", 0))
-            self.reg.add_sensor(Sensor(f"smart/disk{d.n}/written", d.hw, "總寫入量", "data", "B", self.key, "written", 0))
-            self.reg.add_sensor(Sensor(f"smart/disk{d.n}/readtotal", d.hw, "總讀取量", "data", "B", self.key, "readtotal", 0))
-            self.reg.add_sensor(Sensor(f"smart/disk{d.n}/poh", d.hw, "通電時數", "time", "h", self.key, "poh", 0))
         self.ok = True
-        n_smart = 0
         out: dict[str, float] = {}
         self.poll(out)
         self.last = out
+
+    def _scan(self) -> None:
+        """比對目前接著的磁碟：新接上的加入，拔掉的（或同一編號換成另一顆）移除。"""
+        known = {d.n: d for d in self.disks}
+        last = max([8, *known])
+        disks: list[DiskState] = []
+        misses = 0
+        for n in range(32):
+            d = known.get(n)
+            h = open_device(f"\\\\.\\PhysicalDrive{n}")
+            if not h:
+                misses += 1
+                if d is not None:
+                    d.missed += 1
+                    if d.missed < 2 and d.hw in self.reg.hardware:
+                        disks.append(d)             # 只有一次打不開：可能是暫時的，下次再確認
+                    elif self.reg.remove_hardware(d.hw):
+                        log.info("disk %d removed (%s)", n, d.model)
+                if misses > 6 and n > last:
+                    break
+                continue
+            try:
+                ident = self._identity(h)
+                if d is not None and ident is not None and d.ident is not None and ident != d.ident:
+                    self.reg.remove_hardware(d.hw)  # 同一編號換成另一顆磁碟：舊的歷史與統計不能混用
+                    d = None
+                if d is None:
+                    d = DiskState(n)
+                    d.ident = ident
+                    self._describe(h, d)
+                    self._register(d)
+                    if known:                       # 程式啟動後才接上的
+                        log.info("disk %d connected (%s)", n, d.model)
+                elif d.hw in self.reg.hardware and f"smart/{d.hw}/temp" not in self.reg.sensors:
+                    self._register(d)               # 很快拔掉又接回同一顆：系統來源已重新登錄，補上 SMART 的部分
+                d.missed = 0
+                disks.append(d)
+            finally:
+                close_handle(h)
+        self.disks = disks
+
+    def _register(self, d: DiskState) -> None:
+        kind = "SSD" if d.is_ssd else ("HDD" if d.is_ssd is False else "未知")
+        info = {
+            "型號": d.model or "—", "類型": f"{kind}（{d.protocol or d.bus}）",
+            "介面": d.bus or "—", "容量": _gb(d.size), "韌體": d.firmware or "—",
+        }
+        old = self.reg.hardware.get(d.hw)
+        if old is not None:                         # 系統來源先登錄了：保留磁碟機代號等資訊
+            info = {**info, **old.info}
+        self.reg.add_hardware(Hardware(d.hw, "disk", d.model or f"磁碟 {d.n}", self.key, order=30 + d.n, info=info))
+        d.temp_sensors = []
+        self.reg.add_sensor(Sensor(f"smart/disk{d.n}/temp", d.hw, "磁碟溫度", "temperature", "°C", self.key, "temp", 0))
+        self.reg.add_sensor(Sensor(f"smart/disk{d.n}/life", d.hw, "剩餘壽命", "level", "%", self.key, "life", 0))
+        self.reg.add_sensor(Sensor(f"smart/disk{d.n}/written", d.hw, "總寫入量", "data", "B", self.key, "written", 0))
+        self.reg.add_sensor(Sensor(f"smart/disk{d.n}/readtotal", d.hw, "總讀取量", "data", "B", self.key, "readtotal", 0))
+        self.reg.add_sensor(Sensor(f"smart/disk{d.n}/poh", d.hw, "通電時數", "time", "h", self.key, "poh", 0))
+
+    def _update_status(self) -> None:
         n_smart = sum(1 for d in self.disks if d.detail.get("smart_ok"))
         self.status = f"運作中（{len(self.disks)} 顆磁碟，{n_smart} 顆可讀 SMART）"
         need_admin = [d for d in self.disks if not d.detail.get("smart_ok") and d.protocol == "ATA" and not self.admin]
-        if need_admin:
-            self.detail = "SATA 磁碟的 SMART 需以系統管理員身分執行才能讀取。"
+        self.detail = "SATA 磁碟的 SMART 需以系統管理員身分執行才能讀取。" if need_admin else ""
+
+    @staticmethod
+    def _identity(h) -> tuple | None:
+        """STORAGE_DEVICE_DESCRIPTOR → (介面代碼, 廠商, 產品, 韌體, 序號)；由系統快取，不會喚醒休眠中的硬碟。"""
+        raw = ioctl(h, IOCTL_STORAGE_QUERY_PROPERTY, struct.pack("<II", 0, 0) + b"\0" * 4, 1024)
+        if not raw or len(raw) < 36:
+            return None
+        v_off, p_off, r_off, s_off, bus = struct.unpack_from("<IIIII", raw, 12)
+        return bus, _cstr(raw, v_off), _cstr(raw, p_off), _cstr(raw, r_off), _cstr(raw, s_off).rstrip(".")
 
     def _describe(self, h, d: DiskState) -> None:
-        # STORAGE_DEVICE_DESCRIPTOR
-        raw = ioctl(h, IOCTL_STORAGE_QUERY_PROPERTY, struct.pack("<II", 0, 0) + b"\0" * 4, 1024)
-        if raw and len(raw) >= 36:
-            v_off, p_off, r_off, s_off, bus = struct.unpack_from("<IIIII", raw, 12)
-            d.vendor = _cstr(raw, v_off)
-            d.model = " ".join(x for x in (d.vendor, _cstr(raw, p_off)) if x).strip()
-            d.firmware = _cstr(raw, r_off)
-            d.serial = _cstr(raw, s_off).rstrip(".")
+        if d.ident:
+            bus, d.vendor, product, d.firmware, d.serial = d.ident
+            d.model = " ".join(x for x in (d.vendor, product) if x).strip()
             d.bus = BUS_TYPES.get(bus, f"未知({bus})")
             d.protocol = "NVMe" if bus == 17 else ("ATA" if bus in (3, 11) else d.bus)
         # 尋道懲罰 → 判斷 SSD / HDD
@@ -431,7 +467,10 @@ class StorageProvider(Provider):
 
     # ------------------------------------------------------------ 取樣
     def poll(self, out: dict[str, float]) -> None:
+        self._scan()
         for d in self.disks:
+            if d.hw not in self.reg.hardware:
+                continue                            # 系統來源已確認拔除，等它重新出現
             try:
                 if d.protocol == "NVMe":
                     self._read_nvme(d, out)
@@ -453,6 +492,7 @@ class StorageProvider(Provider):
                 log.exception("SMART read failed for disk %s", d.n)
                 d.detail = {"smart_ok": False, "health": "unknown", "note": f"讀取失敗：{e}"}
         self._update_estimates()
+        self._update_status()
         self.reg.extra["disks"] = self.export()
 
     # ------------------------------------------------------------ 壽命推估

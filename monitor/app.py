@@ -29,10 +29,10 @@ from .providers.nvidia import NvidiaProvider
 from .providers.storage import StorageProvider
 from .providers.system import SystemProvider
 from .server import APP_ID, make_server
-from .winapi import (LocationWatcher, find_windows_by_title, fine_timer, fit_in_work_area, frame_offsets, is_admin,
-                     is_topmost, is_window, launch_unelevated, maximize_window, minimize_console, mouse_button_down,
+from .winapi import (LocationWatcher, find_windows_by_title, fine_timer, fit_in_work_area, force_topmost, frame_offsets,
+                     is_admin, is_topmost, is_window, launch_unelevated, maximize_window, minimize_console, mouse_button_down,
                      move_window, set_window_alpha, set_window_pos, work_area,
-                     rect_visible, relaunch_elevated, set_dpi_aware, set_topmost, window_rect, window_scale,
+                     rect_visible, relaunch_elevated, set_dpi_aware, set_topmost, topmost_diag, window_rect, window_scale,
                      window_state)
 
 FROZEN = getattr(sys, "frozen", False)          # 由 PyInstaller 打包成 exe 時為 True
@@ -44,7 +44,7 @@ else:
 WEB = BUNDLE / "web"
 LIB_LHM = BUNDLE / "lib" / "lhm"
 PAWNIO_SETUP = BUNDLE / "lib" / "pawnio" / "PawnIO_setup.exe"   # 隨程式打包的 PawnIO 官方安裝檔（tools/fetch_pawnio.py 下載）
-VERSION = "1.10.7"
+VERSION = "1.10.8"
 
 
 def _pick_data_dir() -> Path:
@@ -198,7 +198,18 @@ class WindowTracker:
                 c = self.clients.get(cid or "")
                 if c:
                     c["pin"] = on
-                if all([set_topmost(h, on) and is_topmost(h) == on for h in hwnds]):
+                if on:
+                    how = [force_topmost(h) for h in hwnds]
+                    done = all(how)
+                    if c and not done and not c["pin_lost"]:
+                        log.info("topmost refused: %s", topmost_diag(c["hwnd"]))
+                    if c:
+                        c["pin_lost"] = not done       # 沒成功：_keep_pinned 會持續補上
+                    if done and any(x != "direct" for x in how):
+                        log.info("topmost set via %s", how)
+                else:
+                    done = all([set_topmost(h, False) and not is_topmost(h) for h in hwnds])
+                if done:
                     return True
         return False
 
@@ -208,10 +219,10 @@ class WindowTracker:
         if not c["pin"] or is_topmost(h):
             c["pin_lost"] = False
             return
-        ok = set_topmost(h, True) and is_topmost(h)
-        if ok or not c["pin_lost"]:
-            log.info("topmost was lost, restored: %s", ok)
-        c["pin_lost"] = not ok
+        how = force_topmost(h)
+        if how or not c["pin_lost"]:
+            log.info("topmost was lost, restored: %s", how or f"no ({topmost_diag(h)})")
+        c["pin_lost"] = not how
 
     # ------------------------------------------------------------ 透明度
     def _apply_alpha(self, c, opaque: bool = False) -> None:
@@ -728,8 +739,11 @@ class App:
         ok = self.windows.pin(cid, [h for h, _ in wins], on)
         state = [is_topmost(h) for h, _ in wins]
         log.info("topmost=%s on %d window(s): %s", on, len(wins), ok)
-        return {"ok": ok, "count": len(wins), "topmost": all(state),
-                "message": "" if ok else "設定失敗（視窗可能屬於權限較高的程式）"}
+        # pending：Windows 暫時拒絕，但視窗由後端管理，會每 1.5 秒自動重試到成功
+        pending = bool(on and not ok and known)
+        return {"ok": ok, "pending": pending, "count": len(wins), "topmost": all(state),
+                "message": "" if ok else "Windows 暫時不允許置頂，會自動重試" if pending
+                else "設定失敗（視窗可能屬於權限較高的程式）"}
 
     # ---------------------------------------------------------------- PawnIO 驅動
     def pawnio_state(self) -> dict:

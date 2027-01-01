@@ -144,6 +144,8 @@ async function refreshMeta() {
   S.hw = Object.fromEntries(m.hardware.map(h => [h.id, h]));
   S.hwList = m.hardware;
   S.aliases = m.aliases;
+  // 已移除的感測器（例如拔掉的外接硬碟）：丟掉舊資料，之後同一編號接上別顆磁碟時不會混在一起
+  for (const id of Object.keys(store.v)) if (!S.sensors[id]) delete store.v[id];
   for (const s of m.sensors) if (!store.v[s.id]) store.v[s.id] = new Array(store.t.length).fill(null);
 }
 
@@ -162,7 +164,7 @@ async function loadHistory() {
 function appendData(d) {
   const k = d.t.length;
   if (!k) { S.stats = d.stats; return; }
-  for (const id of Object.keys(d.v)) if (!store.v[id]) store.v[id] = new Array(store.t.length).fill(null);
+  for (const id of Object.keys(d.v)) if (!store.v[id] && S.sensors[id]) store.v[id] = new Array(store.t.length).fill(null);
   for (const t of d.t) store.t.push(t);
   for (const [id, arr] of Object.entries(store.v)) {
     const col = d.v[id];
@@ -307,6 +309,7 @@ async function setWindow(w) {
 }
 
 function onMetaChanged() {
+  refreshDisks().then(() => { if (S.tab === 'disks') updateDiskCards(); });   // 插拔磁碟：健康度、容量與磁碟健康頁立即跟上
   if (S.summary) { buildSummary(); if (S.sumTab === 'summary') return; }
   if (S.tab === 'perf' && !S.summary) buildPerf();
   if (S.tab === 'temps' || S.tab === 'fans') buildSensorPage(S.tab);
@@ -1172,6 +1175,7 @@ function buildMulti(kind, el) {
   const key = isTemp ? 'tempSel' : 'fanSel';
   let sel = (S[key] || defaultSel(kind)).filter(id => S.sensors[id]);
   if (!S[key]) sel = defaultSel(kind);
+  const absent = (S[key] || []).filter(id => !S.sensors[id]);   // 目前不在的感測器（例如拔掉的外接硬碟）：保留勾選，接回時恢復
   // CPU 溫度／主機板風扇排最前面；風扇：隱藏從未轉動過的（主機板上沒接風扇的插座，一直是 0 RPM）
   const withData = allOfKind(kind).filter(s => hasData(s.id));
   const sensors = withData.filter(s => isTemp || isFanShown(s)).sort((a, b) => sensorRank(a) - sensorRank(b));
@@ -1210,7 +1214,7 @@ function buildMulti(kind, el) {
     cb.checked = sel.includes(s.id);
     cb.onchange = () => {
       if (cb.checked) sel.push(s.id); else sel = sel.filter(x => x !== s.id);
-      S[key] = sel; setPref(key, sel);
+      S[key] = [...sel, ...absent]; setPref(key, S[key]);
       chart.series = mk();
       paint();
       chart.redraw();
@@ -1854,7 +1858,8 @@ async function applyTopmost(on) {
     // 舊版後端沒有這個 API
     r = { ok: false, oldBackend: true, message: '執行中的監控程式是舊版，請按上方「立即重新啟動」後再試' };
   }
-  if (r.ok) S.topmost = on;
+  // pending：Windows 暫時拒絕（偶爾發生在剛登入時），後端會自動重試到成功，按鈕照設定顯示為開啟
+  if (r.ok || r.pending) S.topmost = on;
   updateTopmostButtons();
   return r;
 }
@@ -1864,10 +1869,10 @@ async function toggleTopmost() {
   $$('.pin-btn').forEach(b => b.classList.add('busy'));
   const r = await applyTopmost(on);
   $$('.pin-btn').forEach(b => b.classList.remove('busy'));
-  if (r.ok) {
+  if (r.ok || r.pending) {
     api.post('/api/settings', { always_on_top: on }).catch(() => {});
     if (S.status) S.status.settings.always_on_top = on;
-    toast(on ? '已開啟：一律在最上層' : '已關閉：一律在最上層');
+    toast(r.pending ? r.message : on ? '已開啟：一律在最上層' : '已關閉：一律在最上層');
   } else {
     toast(r.message || '設定失敗', 4500);
   }
@@ -2415,9 +2420,7 @@ async function boot() {
   else switchTab(S.tab);
   updateTopmostButtons();
   updateOpacityUI();
-  if (S.status.settings && S.status.settings.always_on_top) {   // 恢復上次的置頂設定；開機忙碌時若失敗，稍後再試一次
-    applyTopmost(true).then(r => { if (!r.ok && S.winCtl) setTimeout(() => { if (!S.topmost) applyTopmost(true); }, 3000); });
-  }
+  if (S.status.settings && S.status.settings.always_on_top) applyTopmost(true);   // 恢復上次的置頂設定（沒成功時由後端持續重試）
   setTimeout(poll, 300);
 }
 

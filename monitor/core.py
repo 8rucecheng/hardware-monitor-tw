@@ -87,6 +87,26 @@ class Registry:
                     hw.info = merged
                     self.meta_version += 1
 
+    def remove_hardware(self, hw_id: str) -> bool:
+        """移除硬體與它的所有感測器、歷史與統計（例如拔掉的外接硬碟）。
+
+        以新的 dict 取代而不是就地刪除：其他執行緒可能正在沒有鎖的情況下逐一讀取（例如風扇控制）。
+        """
+        with self.lock:
+            if hw_id not in self.hardware:
+                return False
+            self.hardware = {k: v for k, v in self.hardware.items() if k != hw_id}
+            gone = {sid for sid, s in self.sensors.items() if s.hw == hw_id}
+            self.sensors = {k: v for k, v in self.sensors.items() if k not in gone}
+            self.order = [sid for sid in self.order if sid not in gone]
+            for i, sid in enumerate(self.order):
+                self.sensors[sid].idx = i
+            for d in (self.values, self.current, self.stat_min, self.stat_max, self.stat_sum, self.stat_cnt):
+                for sid in gone:
+                    d.pop(sid, None)
+            self.meta_version += 1
+            return True
+
     def add_sensor(self, s: Sensor) -> Sensor:
         with self.lock:
             old = self.sensors.get(s.id)

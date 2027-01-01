@@ -219,6 +219,50 @@ def is_topmost(hwnd: int) -> bool:
     return bool(user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
 
 
+user32.CreateWindowExW.restype = wt.HWND
+user32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+user32.DestroyWindow.argtypes = [wt.HWND]
+user32.GetForegroundWindow.restype = wt.HWND
+user32.IsHungAppWindow.argtypes = [wt.HWND]
+
+
+def force_topmost(hwnd: int) -> str | None:
+    """設定置頂並確認；剛登入 Windows 時一般做法偶爾會被系統拒絕（持續數分鐘），依序改用其他做法。
+
+    回傳成功的做法，都不行時回傳 None。
+    """
+    if set_topmost(hwnd, True) and is_topmost(hwnd):
+        return "direct"
+    set_topmost(hwnd, False)
+    if set_topmost(hwnd, True) and is_topmost(hwnd):
+        return "toggle"
+    # 排在一個「建立時就置頂」的視窗後面，會成為置頂視窗（輔助視窗不可見，用完立即關閉）
+    helper = user32.CreateWindowExW(WS_EX_TOPMOST | 0x80 | 0x08000000, "Static", None, 0x80000000,   # TOOLWINDOW | NOACTIVATE, WS_POPUP
+                                    0, 0, 1, 1, None, None, None, None)
+    if helper:
+        try:
+            user32.SetWindowPos(hwnd, helper, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        finally:
+            user32.DestroyWindow(helper)
+        if is_topmost(hwnd):
+            return "helper"
+    return None
+
+
+def topmost_diag(hwnd: int) -> str:
+    """置頂失敗時寫入記錄的狀況，供日後找原因。"""
+    ctypes.set_last_error(0)
+    ret = set_topmost(hwnd, True)
+    err = ctypes.get_last_error()
+    fg = user32.GetForegroundWindow()
+    buf = ctypes.create_unicode_buffer(64)
+    if fg:
+        user32.GetClassNameW(wt.HWND(fg), buf, 64)
+    return (f"ret={ret} err={err} exstyle=0x{user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF:08X} "
+            f"hung={bool(user32.IsHungAppWindow(hwnd))} foreground={'self' if fg == hwnd else buf.value or 'none'}")
+
+
 # ---- 視窗透明度（WS_EX_LAYERED + SetLayeredWindowAttributes；由系統合成，網頁照常繪製）
 WS_EX_LAYERED, LWA_ALPHA = 0x00080000, 0x2
 user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t

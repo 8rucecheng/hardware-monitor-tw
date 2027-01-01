@@ -32,7 +32,7 @@ $board = Get-CimInstance Win32_BaseBoard | Select-Object Manufacturer,Product
 $bios = Get-CimInstance Win32_BIOS | Select-Object SMBIOSBIOSVersion,ReleaseDate
 $os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber
 $pf = Get-CimInstance Win32_PageFileUsage | Select-Object Name,AllocatedBaseSize,CurrentUsage
-$na = Get-CimInstance Win32_NetworkAdapter -Filter "NetConnectionStatus=2" | Select-Object NetConnectionID,Name,AdapterType,Speed
+$na = @NICS@
 @{
   cpu = ($cpu | Select-Object -First 1 Name,NumberOfCores,NumberOfLogicalProcessors,L2CacheSize,L3CacheSize,MaxClockSpeed,SocketDesignation,VirtualizationFirmwareEnabled)
   sockets = $cpu.Count; cache = $cache; mem = $mem; slots = $arr; gpu = $gpu; board = $board; bios = $bios
@@ -41,10 +41,17 @@ $na = Get-CimInstance Win32_NetworkAdapter -Filter "NetConnectionStatus=2" | Sel
 """
 
 
-def run_cim() -> dict:
+# 已連線的網路介面卡（型號、連線類型）：啟動時與其他靜態資訊一起查詢，之後接上新的介面卡時單獨查詢
+_NICS = 'Get-CimInstance Win32_NetworkAdapter -Filter "NetConnectionStatus=2" | Select-Object NetConnectionID,Name,AdapterType,Speed'
+_CIM_SCRIPT = _CIM_SCRIPT.replace("@NICS@", _NICS)
+_NIC_SCRIPT = ("$ErrorActionPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+               f"@{{ netadapters = @({_NICS}) }} | ConvertTo-Json -Depth 4 -Compress")
+
+
+def run_cim(script: str = _CIM_SCRIPT) -> dict:
     try:
         r = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", _CIM_SCRIPT],
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
             capture_output=True, timeout=60, creationflags=0x08000000,
         )
         return json.loads(r.stdout.decode("utf-8", "replace") or "{}")
@@ -65,6 +72,16 @@ def _fmt_bytes(n: float) -> str:
             return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
         n /= 1024
     return str(n)
+
+
+DISK_GONE_TICKS = 2     # 連續幾次取樣都沒有這顆磁碟才算拔除（避免計數器偶爾少一筆就誤判）
+NIC_GONE_TICKS = 3      # 網路介面卡同上；驅動程式重新載入時會短暫消失，多等一次
+
+
+def _parse_disk(inst: str) -> tuple[int, str] | None:
+    """PhysicalDisk 執行個體名稱（例如 "3 F: G:"）→ (磁碟編號, 磁碟機代號)；_Total 等回傳 None。"""
+    m = re.match(r"^(\d+)\s*(.*)$", inst)
+    return (int(m.group(1)), m.group(2).strip()) if m else None
 
 
 def _volume_usage(letters: str) -> tuple[int, int]:
@@ -160,11 +177,16 @@ class SystemProvider(Provider):
             reg.add_sensor(Sensor(sid, "mem", nm, kind, unit, self.key, role))
 
         # ---- 磁碟（硬體由 storage provider 先登錄；此處補上活動與傳輸速率）
-        self.disks: dict[str, int] = {}
-        self._scan_disks()
+        self.disks: dict[str, int] = {}          # 執行個體名稱（編號 + 磁碟機代號）→ 磁碟編號
+        self.disk_miss: dict[int, int] = {}      # 磁碟編號 → 連續幾次取樣沒看到
+        self.tick = 0
+        self.disk_rescan = False                 # 靜態資訊載入後，請取樣執行緒補上分頁檔等資訊
+        self._sync_disks(force=True)
 
         # ---- 網路
-        self.nics: dict[str, str] = {}
+        self.nics: dict[str, str] = {}           # 連線名稱 → 硬體 id（改動時換成新的 dict，查詢型號的執行緒也會讀）
+        self.nic_miss: dict[str, int] = {}       # 連線名稱 → 連續幾次取樣沒看到
+        self.netadapters: dict[str, dict] = {}   # 連線名稱 → 型號等靜態資訊
         self.net_prev = psutil.net_io_counters(pernic=True)
         self.net_prev_t = time.time()
         self._scan_nics()
@@ -174,7 +196,6 @@ class SystemProvider(Provider):
         if self.has_tz:
             self._scan_tz()
 
-        self.tick = 0
         self.ok = True
         self.status = "運作中"
         threading.Thread(target=self._load_static, daemon=True).start()
@@ -260,25 +281,37 @@ class SystemProvider(Provider):
 
         self.reg.extra["gpus_cim"] = _as_list(d.get("gpu"))
         self.pagefiles = [p.get("Name", "") for p in _as_list(d.get("pagefile"))]
-        self.netadapters = {a.get("NetConnectionID"): a for a in _as_list(d.get("netadapters")) if a.get("NetConnectionID")}
-        for nic, hid in self.nics.items():
-            a = self.netadapters.get(nic)
-            if a:
-                self.reg.update_info(hid, {"介面卡名稱": a.get("Name", ""), "連線類型": a.get("AdapterType") or ""})
-        self._scan_disks(force=True)
+        self._apply_nic_info(d)
+        self.disk_rescan = True
 
     # ------------------------------------------------------------ 磁碟
-    def _scan_disks(self, force: bool = False) -> None:
+    def _sync_disks(self, force: bool = False) -> None:
+        """讓登錄的磁碟與目前接著的一致：新接上的加入、拔掉的移除、磁碟機代號改變的更新。"""
         # 佇列長度是瞬時值計數器，第一次取樣就有執行個體清單
-        for inst in self.q.array("disk_qlen"):
-            m = re.match(r"^(\d+)\s*(.*)$", inst)
-            if not m:
-                continue
-            n = int(m.group(1))
-            letters = m.group(2).strip()
+        now = {inst: p for inst in self.q.array("disk_qlen") if (p := _parse_disk(inst))}
+        if not now:
+            return                               # 計數器暫時讀不到，不能當成磁碟全部拔掉
+        present = {n for n, _ in now.values()}
+        changed = False
+        for n in set(self.disks.values()) - present:
+            self.disk_miss[n] = self.disk_miss.get(n, 0) + 1
+            if self.disk_miss[n] >= DISK_GONE_TICKS:
+                self.disks = {i: k for i, k in self.disks.items() if k != n}
+                del self.disk_miss[n]
+                self.reg.remove_hardware(f"disk{n}")
+                log.info("disk %d removed", n)
+                changed = True
+        for n in present:
+            self.disk_miss.pop(n, None)
+        # 同一顆磁碟換了磁碟機代號（例如 "3" → "3 F:"）：去掉舊的名稱
+        stale = [i for i, n in self.disks.items() if n in present and i not in now]
+        if stale:
+            self.disks = {i: n for i, n in self.disks.items() if i not in stale}
+        for inst, (n, letters) in now.items():
             hid = f"disk{n}"
-            if inst in self.disks and not force:
+            if inst in self.disks and f"sys/{hid}/read" in self.reg.sensors and not force:
                 continue
+            changed = True
             self.disks[inst] = n
             if hid not in self.reg.hardware:
                 self.reg.add_hardware(Hardware(hid, "disk", f"磁碟 {n}", self.key, order=30 + n))
@@ -297,7 +330,8 @@ class SystemProvider(Provider):
             reg.add_sensor(Sensor(f"sys/disk{n}/write", hid, "寫入速度", "throughput", "B/s", self.key, "write"))
             reg.add_sensor(Sensor(f"sys/disk{n}/resp", hid, "平均回應時間", "time", "ms", self.key, "resp", 2))
             reg.add_sensor(Sensor(f"sys/disk{n}/queue", hid, "佇列長度", "count", "", self.key, "queue", 0))
-        self._update_space()
+        if changed or self.tick % 30 == 0:
+            self._update_space()
 
     def _update_space(self) -> None:
         """每顆實體磁碟上所有磁碟區的已用／總容量，給磁碟健康頁使用。
@@ -305,8 +339,8 @@ class SystemProvider(Provider):
         數值放在 extra（隨 /api/disks 送出），不寫進硬體資訊，以免每次容量變動都讓前端重建畫面。
         """
         space = {}
-        for inst, n in list(self.disks.items()):
-            letters = re.sub(r"^\d+\s*", "", inst).strip()
+        for inst, n in self.disks.items():
+            letters = _parse_disk(inst)[1]
             used, total = _volume_usage(letters)
             space[f"disk{n}"] = {"letters": letters, "used": used, "total": total}
         self.reg.extra["disk_space"] = space
@@ -314,7 +348,32 @@ class SystemProvider(Provider):
     # ------------------------------------------------------------ 網路
     _NIC_SKIP = re.compile(r"loopback|isatap|teredo|6to4|pseudo", re.I)
 
+    def _apply_nic_info(self, d: dict) -> None:
+        """把查到的型號、連線類型補到網路介面卡上。"""
+        found = {a["NetConnectionID"]: a for a in _as_list(d.get("netadapters")) if a.get("NetConnectionID")}
+        self.netadapters = {**self.netadapters, **found}
+        for nic, hid in self.nics.items():
+            a = self.netadapters.get(nic)
+            if a:
+                self.reg.update_info(hid, {"介面卡名稱": a.get("Name", ""), "連線類型": a.get("AdapterType") or ""})
+
+    def _drop_nics(self, cur: dict) -> None:
+        """移除已經不存在的網路介面卡（拔掉 USB 網卡、停用、VPN 關閉）。
+
+        只是沒有連線（網路線鬆脫、路由器重開、Wi-Fi 中斷）的介面卡仍在清單中，卡片與歷史都保留。
+        """
+        if not cur:
+            return
+        for name in [n for n in self.nics if n not in cur]:
+            self.nic_miss[name] = self.nic_miss.get(name, 0) + 1
+            if self.nic_miss[name] >= NIC_GONE_TICKS:
+                self.reg.remove_hardware(self.nics[name])
+                self.nics = {n: h for n, h in self.nics.items() if n != name}
+                log.info("network adapter removed: %s", name)
+        self.nic_miss = {n: c for n, c in self.nic_miss.items() if n in self.nics and n not in cur}
+
     def _scan_nics(self) -> None:
+        added = []
         stats = psutil.net_if_stats()
         addrs = psutil.net_if_addrs()
         for name, st in stats.items():
@@ -324,7 +383,8 @@ class SystemProvider(Provider):
             if c is None:
                 continue
             hid = "net:" + name
-            self.nics[name] = hid
+            self.nics = {**self.nics, name: hid}
+            added.append(name)
             ipv4 = [a.address for a in addrs.get(name, []) if a.family == 2]
             ipv6 = [a.address for a in addrs.get(name, []) if a.family == 23 and not a.address.startswith("fe80")]
             kind = "Wi-Fi" if re.search(r"wi-?fi|wlan|wireless|無線", name, re.I) else (
@@ -339,6 +399,13 @@ class SystemProvider(Provider):
             self.reg.add_hardware(Hardware(hid, "network", name, self.key, order=order, info=info))
             self.reg.add_sensor(Sensor(f"sys/net/{name}/send", hid, "傳送", "throughput", "bps", self.key, "send", 0))
             self.reg.add_sensor(Sensor(f"sys/net/{name}/recv", hid, "接收", "throughput", "bps", self.key, "recv", 0))
+        if added and self.tick:                  # 程式啟動後才出現的；啟動時的由 _load_static 一起查
+            log.info("network adapter connected: %s", ", ".join(added))
+            if all(n in self.netadapters for n in added):
+                self._apply_nic_info({})         # 之前看過的（拔掉又接回）：直接沿用
+            else:
+                threading.Thread(target=lambda: self._apply_nic_info(run_cim(_NIC_SCRIPT)), daemon=True,
+                                 name="nic-info").start()
 
     # ------------------------------------------------------------ ACPI
     def _scan_tz(self) -> None:
@@ -400,8 +467,8 @@ class SystemProvider(Provider):
         except Exception:  # noqa: BLE001
             pass
 
-        if self.tick % 30 == 0:
-            self._scan_disks()
+        force, self.disk_rescan = self.disk_rescan, False
+        self._sync_disks(force)
         idle = q.array("disk_idle")
         rd, wr, rs, ql = q.array("disk_read"), q.array("disk_write"), q.array("disk_resp"), q.array("disk_qlen")
         for inst, n in self.disks.items():
@@ -424,8 +491,10 @@ class SystemProvider(Provider):
             if a and b:
                 out[f"sys/net/{name}/send"] = max(0, b.bytes_sent - a.bytes_sent) * 8 / dt
                 out[f"sys/net/{name}/recv"] = max(0, b.bytes_recv - a.bytes_recv) * 8 / dt
+        appeared = cur.keys() - self.net_prev.keys()
         self.net_prev, self.net_prev_t = cur, now
-        if self.tick % 15 == 0:
+        self._drop_nics(cur)
+        if appeared or self.tick % 5 == 0:
             self._scan_nics()
 
         if self.has_tz:
